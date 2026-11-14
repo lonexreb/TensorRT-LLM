@@ -2712,6 +2712,7 @@ class PyExecutor:
         """
         for request in requests:
             self._check_benchmark_schedule_request(request)
+            self._validate_request_admission_capacity(request)
         req_ids = self.executor_request_queue.enqueue_requests(requests)
         if result_wait_queue is not None:
             self._response_channel.register(req_ids, result_wait_queue)
@@ -3343,6 +3344,7 @@ class PyExecutor:
         Enqueue a new request.
         """
         self._check_benchmark_schedule_request(request)
+        self._validate_request_admission_capacity(request)
         req_id = self.executor_request_queue.enqueue_request(request)
         if result_wait_queue is not None:
             self._response_channel.register([req_id], result_wait_queue)
@@ -9920,6 +9922,24 @@ class PyExecutor:
         if self.enable_attention_dp:
             return self.dist.tp_size * self.max_num_active_requests
         return self.max_num_active_requests
+
+    def _validate_request_admission_capacity(self,
+                                             request: ExecutorRequest) -> None:
+        """Reject a request whose sequences can never be admitted together.
+
+        The waiting queue admits a request together with all of its child
+        requests. A request needing more sequences than the admission capacity
+        would stay at the head of the waiting queue forever and block every
+        request queued behind it, so fail it before it is enqueued.
+        """
+        num_sequences = 1 + get_num_child_requests(request)
+        admission_capacity = self._get_request_admission_capacity()
+        if num_sequences > admission_capacity:
+            raise ValueError(
+                f"num_return_sequences ({num_sequences}, from n/best_of) "
+                f"needs {num_sequences} concurrently active sequences, but "
+                f"the executor admits at most {admission_capacity}; lower "
+                f"n/best_of or increase max_batch_size.")
 
     def _configure_benchmark_req_queues_size(self) -> None:
         """Configure scalar gating or a bounded, ordered benchmark schedule."""

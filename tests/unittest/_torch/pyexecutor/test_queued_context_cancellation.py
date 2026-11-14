@@ -79,6 +79,7 @@ def executor() -> PyExecutor:
     engine._pending_response_terminations = []
     engine._response_channel = ResponseChannel()
     engine.enable_attention_dp = False
+    engine.max_num_active_requests = 8
     engine.gather_all_responses = False
     engine.kv_connector_manager = None
     engine.kv_cache_transceiver = SimpleNamespace(_fp4_mla_bridge_enabled=False)
