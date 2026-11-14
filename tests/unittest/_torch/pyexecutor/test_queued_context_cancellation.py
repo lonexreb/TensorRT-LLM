@@ -23,6 +23,7 @@ from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue, WaitingQueue
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import PriorityWaitingQueue
 from tensorrt_llm.bindings.executor import (
+    ContextPhaseParams,
     FinishReason,
     OutputConfig,
     Request,
@@ -55,6 +56,13 @@ def _request(
         output_config=OutputConfig(exclude_input_from_output=True),
         streaming=streaming,
     )
+
+
+_ANSWERED_REQUEST_TYPES = pytest.mark.parametrize(
+    "request_type",
+    [RequestType.REQUEST_TYPE_CONTEXT_ONLY, RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION],
+    ids=["context_only", "context_and_generation"],
+)
 
 
 @pytest.fixture
@@ -130,14 +138,20 @@ def _results(executor: PyExecutor, request_id: int) -> list[LlmResponse]:
     return responses
 
 
+@_ANSWERED_REQUEST_TYPES
 @pytest.mark.parametrize("queue_type", [FCFSWaitingQueue, PriorityWaitingQueue])
 @pytest.mark.parametrize("already_waiting", [False, True])
 def test_fetch_completes_queued_context_cancel_without_admission(
-    executor: PyExecutor, queue_type: type[WaitingQueue], already_waiting: bool
+    executor: PyExecutor,
+    queue_type: type[WaitingQueue],
+    already_waiting: bool,
+    request_type: RequestType,
 ) -> None:
     """Real fetch must respond even when capacity never admits another request."""
     executor.waiting_queue = queue_type()
-    request_id = executor.executor_request_queue.enqueue_request(_request())
+    request_id = executor.executor_request_queue.enqueue_request(
+        _request(request_type=request_type)
+    )
     if already_waiting:
         executor._fetch_and_enqueue_requests(executor.waiting_queue, 0)
     executor.executor_request_queue.enqueue_cancel_request(request_id)
@@ -192,11 +206,16 @@ def test_duplicate_cancel_preserves_other_waiters_and_cancel_ids(
 @pytest.mark.parametrize(
     "sequences,beams,streaming", [(1, 1, False), (1, 1, True), (3, 1, False), (1, 2, False)]
 )
+@_ANSWERED_REQUEST_TYPES
 def test_cancel_preserves_native_sequence_and_client_identity(
-    executor: PyExecutor, sequences: int, beams: int, streaming: bool
+    executor: PyExecutor,
+    sequences: int,
+    beams: int,
+    streaming: bool,
+    request_type: RequestType,
 ) -> None:
     request_id = executor.executor_request_queue.enqueue_request(
-        _request(sequences=sequences, beams=beams, streaming=streaming)
+        _request(sequences=sequences, beams=beams, streaming=streaming, request_type=request_type)
     )
     executor.executor_request_queue.enqueue_cancel_request(request_id)
     assert executor._fetch_new_requests(executor.waiting_queue, []) == []
@@ -244,6 +263,24 @@ def test_cancel_uses_request_id_when_client_id_is_absent(executor: PyExecutor) -
     executor._cancel_queued_context_requests(executor.waiting_queue)
     (response,) = _results(executor, 7)
     assert response.client_id == response.request_id == 7
+
+
+def test_generation_only_cancel_stays_on_existing_path(executor: PyExecutor) -> None:
+    """A queued GEN-only request is not answered before admission."""
+    request = Request(
+        input_token_ids=[1, 2, 3],
+        max_tokens=4,
+        type=RequestType.REQUEST_TYPE_GENERATION_ONLY,
+        # A GEN-only request arrives from a context server with its first token.
+        context_phase_params=ContextPhaseParams([100], 3, None, None, None, None),
+    )
+    entry = RequestQueueItem(3, request)
+    executor.waiting_queue.add_request(entry)
+    executor.canceled_req_ids = [3]
+    executor._cancel_queued_context_requests(executor.waiting_queue)
+    assert [item.id for item in executor.waiting_queue] == [3]
+    assert executor.canceled_req_ids == [3]
+    assert executor.responses == {}
 
 
 def test_activation_winner_stays_on_existing_cancel_path(executor: PyExecutor) -> None:

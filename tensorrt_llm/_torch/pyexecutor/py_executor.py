@@ -134,11 +134,11 @@ from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
                              append_kv_cache_iteration_stats)
 # yapf: disable
-from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
-                          LlmRequest, LlmRequestState, LlmResponse,
-                          MultimodalEncoderRequestError, get_draft_token_length,
-                          get_mm_context_chunk_start, get_mm_items_for_chunk,
-                          get_mm_pending_items,
+from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
+                          ExecutorRequest, LlmRequest, LlmRequestState,
+                          LlmResponse, MultimodalEncoderRequestError,
+                          get_draft_token_length, get_mm_context_chunk_start,
+                          get_mm_items_for_chunk, get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -745,6 +745,14 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     return without_batch_idx + [
         req for req in requests if req.py_batch_idx is not None
     ]
+
+
+# Queued request types whose cancellation is answered before admission. A
+# queued GEN-only request is left to its existing cancellation path.
+_QUEUED_CANCEL_REQUEST_TYPES = (
+    RequestType.REQUEST_TYPE_CONTEXT_ONLY,
+    RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+)
 
 
 class PyExecutor:
@@ -10466,10 +10474,14 @@ class PyExecutor:
 
     def _cancel_queued_context_requests(self,
                                         waiting_queue: WaitingQueue) -> None:
-        """Finish cancelled CTX work before admission or rank placement.
+        """Finish cancelled queued work before admission or rank placement.
 
-        The executor loop serializes removal with activation. Entries already
-        activated remain on the existing active-request cancellation path.
+        Covers CTX-only and ordinary context-and-generation requests. Without
+        this, a request cancelled while still waiting was only dropped from the
+        queue and its client never got a final response. GEN-only entries stay
+        on their existing path. The executor loop serializes removal with
+        activation. Entries already activated remain on the existing
+        active-request cancellation path.
         No model, KV, or transfer resources have been acquired for these raw
         entries, so only a terminal response is emitted, not resource teardown.
 
@@ -10481,8 +10493,8 @@ class PyExecutor:
         cancelled_ids = set(self.canceled_req_ids)
         cancelled_items = [
             item for item in waiting_queue
-            if item.id in cancelled_ids and item.request is not None and
-            item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+            if item.id in cancelled_ids and item.request is not None
+            and item.request.request_type in _QUEUED_CANCEL_REQUEST_TYPES
         ]
         if not cancelled_items:
             return
@@ -10517,7 +10529,7 @@ class PyExecutor:
                 exclude_input_from_output,
                 client_id=raw.client_id
                 if raw.client_id is not None else item.id,
-                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+                llm_request_type=REQUEST_TYPE_MAPPING[raw.request_type],
                 return_perf_metrics=raw.output_config.return_perf_metrics,
             )
             for child_id in item.child_req_ids or ():
